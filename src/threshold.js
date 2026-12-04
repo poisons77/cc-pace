@@ -10,9 +10,9 @@
 //     "run": "cc-account rotate"          // shell command
 //   }
 
-import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { launchHidden } from "./launch.js";
 
 /** One command per window: the latch key includes the reset time, so it clears on its own. */
 function latchPath(configFile) {
@@ -46,17 +46,6 @@ export function evaluate(limits, rule) {
     return { run: rule.run, key: `${rule.bucket}:${bucket.resets_at}` };
 }
 
-/** Fire and forget - the statusline must not wait for whatever this starts. */
-function launch(command) {
-    const child = spawn(command, {
-        shell: true,
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-    });
-    child.unref();
-}
-
 /**
  * Runs the configured command at most once per rate-limit window. Never throws.
  */
@@ -73,7 +62,8 @@ export function runThresholdHook(limits, rule, configFile) {
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, `${JSON.stringify({ lastKey: hit.key, firedAt: new Date().toISOString() })}\n`);
 
-        launch(hit.run);
+        // Fire and forget - the statusline must not wait for whatever this starts.
+        launchHidden(hit.run);
         return hit.key;
     } catch {
         return null;

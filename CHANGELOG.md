@@ -18,6 +18,8 @@ as [`claude-code-pace`](https://www.npmjs.com/package/claude-code-pace).
   reading per account, and only a new reply moves it - down as well as up. A weekly reset is taken
   as soon as a session reads it, including in the first two minutes after a switch, and a session
   still talking to another account updates that account's reading instead of dropping it.
+- On Windows, every account switch and every `onThreshold` command flashed a console window for a
+  moment. They now run without any window.
 - A turn stopped on a usage limit now marks that account at 100% for that window, so rotation
   moves on instead of keeping it as the account with room.
 
