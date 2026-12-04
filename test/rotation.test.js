@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { decide, display, readForecast, watchedBuckets, runRotation } from "../src/rotation.js";
 
@@ -541,12 +541,14 @@ test("a session idle since a switch, still holding another account's numbers, is
 
     // Once B's window has refilled, A must still not rank as a fresh week ahead of C.
     const later = NOW + 1300;
+    const own = { seven_day: { used_percentage: 90, resets_at: NOW + 4 * 86400 } };
     const spent = { seven_day: { used_percentage: 96, resets_at: NOW + 4 * 86400 } };
-    assert.equal(runRotation(spent, weekly, configFile, later), "to-peer");
+    assert.equal(runRotation(own, weekly, configFile, later - 60), null);
+    assert.equal(runRotation(spent, weekly, configFile, later), "to-peer", "a reply of A's own climbs");
     assert.equal(JSON.parse(readFileSync(stateFile, "utf8")).target, "B", "B's week has refilled; A's has not");
 });
 
-test("a lower reading of a window already saved is a stale payload, and the saved one stands", () => {
+test("only a session's new reply moves a saved window, up or down; a repeat never does", () => {
     const dir = mkdtempSync(join(tmpdir(), "cc-pace-climb-"));
     const configFile = join(dir, "config.json");
     const stateFile = join(dir, "rotation-state.json");
@@ -559,15 +561,122 @@ test("a lower reading of a window already saved is a stale payload, and the save
     const reading = (used) => ({ seven_day: { used_percentage: used, resets_at: resets } });
     const saved = () => JSON.parse(readFileSync(stateFile, "utf8")).seen.A.buckets.seven_day;
 
-    runRotation(reading(80), weekly, configFile, NOW);
-    runRotation(reading(70), weekly, configFile, NOW + 60);
-    assert.deepEqual(saved(), { used: 80, resets });
-    runRotation(reading(85), weekly, configFile, NOW + 120);
-    assert.deepEqual(saved(), { used: 85, resets });
+    const working = { session: "working" };
+    const idle = { session: "idle" };
+    runRotation(reading(80), weekly, configFile, NOW, working);
+    // The server lowered the week: the working session's next reply carries it.
+    runRotation(reading(12), weekly, configFile, NOW + 60, working);
+    assert.deepEqual(saved(), { used: 12, resets });
+
+    // A session idle since before the drop redraws its old reply every minute: never a switch.
+    assert.equal(runRotation(reading(98), weekly, configFile, NOW + 120, idle), null, "first sight is not news");
+    assert.equal(runRotation(reading(98), weekly, configFile, NOW + 180, idle), null, "a repeat is not news");
+    assert.deepEqual(saved(), { used: 12, resets });
+
+    runRotation(reading(20), weekly, configFile, NOW + 240, working);
+    assert.deepEqual(saved(), { used: 20, resets });
 
     // A window already gone describes nothing now, and is not filed over the live one.
-    runRotation({ seven_day: { used_percentage: 10, resets_at: NOW } }, weekly, configFile, NOW + 180);
-    assert.deepEqual(saved(), { used: 85, resets });
+    runRotation({ seven_day: { used_percentage: 10, resets_at: NOW } }, weekly, configFile, NOW + 300, working);
+    assert.deepEqual(saved(), { used: 20, resets });
+
+    // The idle session's first new reply is news like any other, and spends the account.
+    assert.equal(runRotation(reading(97), weekly, configFile, NOW + 360, idle), "to-peer");
+});
+
+test("a reply landed while a switch settles is read after it, and a reset week replaces the saved one", () => {
+    const home = engineHome("cc-pace-reset-");
+    const old = NOW + 2 * 86400;
+    const seen = {
+        A: { at: NOW - 86400, buckets: { seven_day: { used: 100, resets: old } } },
+        B: { at: NOW - 86400, buckets: { seven_day: { used: 13, resets: NOW + 4 * 86400 } } },
+    };
+    writeFileSync(home.stateFile, JSON.stringify({ seen }));
+    const s = { session: "s" };
+    // On B before the move to A.
+    home.publish("B", NOW - 3600);
+    runRotation({ seven_day: { used_percentage: 13, resets_at: NOW + 4 * 86400 } }, home.rule, home.configFile, NOW - 60, s);
+
+    // Moved to A, whose week was reset: the first reply lands inside the settle.
+    home.publish("A", NOW);
+    const reset = { seven_day: { used_percentage: 0, resets_at: old } };
+    runRotation(reset, home.rule, home.configFile, NOW + 30, s);
+    assert.equal(runRotation(reset, home.rule, home.configFile, NOW + 180, s), null, "A has room: no switch");
+    assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 0, resets: old });
+
+    // A reset that starts a new week is filed even from a session seen for the first time.
+    const week = { seven_day: { used_percentage: 1, resets_at: NOW + 7 * 86400 } };
+    assert.equal(runRotation(week, home.rule, home.configFile, NOW + 240, { session: "new" }), null);
+    assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 1, resets: NOW + 7 * 86400 });
+});
+
+test("a session's new reply from another account is filed under that account, down as well as up", () => {
+    const home = engineHome("cc-pace-elsewhere-");
+    const bWeek = NOW + 2 * 86400;
+    const seen = {
+        A: { at: NOW - 600, buckets: { seven_day: { used: 13, resets: NOW + 4 * 86400 } } },
+        B: { at: NOW - 86400, buckets: { seven_day: { used: 100, resets: bWeek } } },
+    };
+    writeFileSync(home.stateFile, JSON.stringify({ seen }));
+    home.publish("A", NOW - 3600);
+    const kakka = { session: "kakka" };
+    runRotation({ seven_day: { used_percentage: 100, resets_at: bWeek } }, home.rule, home.configFile, NOW, kakka);
+    // B's week was reset; this session still speaks to B.
+    assert.equal(runRotation({ seven_day: { used_percentage: 0, resets_at: bWeek } }, home.rule, home.configFile, NOW + 60, kakka), null);
+    assert.deepEqual(home.state().seen.B.buckets.seven_day, { used: 0, resets: bWeek });
+    assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 13, resets: NOW + 4 * 86400 }, "A is untouched");
+});
+
+test("an idle session repeating another account's old, higher number is never filed under the active one", () => {
+    const home = engineHome("cc-pace-idle-other-");
+    const aWeek = NOW + 2 * 86400;
+    const bWeek = NOW + 4 * 86400;
+    const seen = {
+        A: { at: NOW - 600, buckets: { seven_day: { used: 1, resets: aWeek } } },
+        B: { at: NOW - 600, buckets: { seven_day: { used: 13, resets: bWeek } } },
+    };
+    writeFileSync(home.stateFile, JSON.stringify({ seen }));
+    home.publish("A", NOW - 3600);
+    // Idle since B was at 98%, before the server lowered B's week to 13%.
+    const idle = { session: "idle" };
+    const old = { seven_day: { used_percentage: 98, resets_at: bWeek } };
+    writeFileSync(
+        home.stateFile,
+        JSON.stringify({ seen, sessions: { idle: { at: NOW - 600, readings: { seven_day: { used: 98, resets: bWeek } } } } }),
+    );
+    assert.equal(runRotation(old, home.rule, home.configFile, NOW, idle), null, "A has room: no switch");
+    assert.deepEqual(home.state().seen, seen, "neither A nor B takes the repeat");
+});
+
+test("a turn stopped on a limit files the active account at 100% of that window and moves on", () => {
+    const home = engineHome("cc-pace-stop-");
+    home.publish("A", NOW - 3600);
+    const resets = NOW + 2 * 86400;
+    const seen = {
+        A: { at: NOW - 86400, buckets: { seven_day: { used: 90, resets } } },
+        B: { at: NOW - 86400, buckets: { seven_day: { used: 40, resets: NOW + 3 * 86400 } } },
+    };
+    writeFileSync(home.stateFile, JSON.stringify({ seen }));
+    const stopLine = (at) =>
+        JSON.stringify({
+            type: "assistant",
+            timestamp: new Date(at * 1000).toISOString(),
+            apiError: "usage_limit_reached",
+            apiErrorParams: { rate_limit_info: { status: "rejected", resetsAt: resets, rateLimitType: "seven_day" } },
+        });
+    const transcript = join(dirname(home.stateFile), "session.jsonl");
+    // The payload still repeats the reply before the refusal.
+    const repeat = { seven_day: { used_percentage: 90, resets_at: resets } };
+
+    // A stop from before the switch to A belongs to the account then active.
+    writeFileSync(transcript, `{"type":"user"}\n${stopLine(NOW - 7200)}\n`);
+    assert.equal(runRotation(repeat, home.rule, home.configFile, NOW, { session: "s", transcript }), null);
+    assert.equal(home.state().seen.A.buckets.seven_day.used, 90);
+
+    writeFileSync(transcript, `{"type":"user"}\n${stopLine(NOW + 30)}\n`);
+    assert.equal(runRotation(repeat, home.rule, home.configFile, NOW + 60, { session: "s", transcript }), "to-peer");
+    assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 100, resets });
+    assert.equal(home.state().target, "B");
 });
 
 /** A temporary engine home: config, published identity, and a reader for the engine's own state. */

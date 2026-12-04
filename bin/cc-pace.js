@@ -159,7 +159,12 @@ async function main() {
 
     // After the line is written, so neither can delay the render. Any switch is spawned detached.
     if (live && config.onThreshold) runThresholdHook(payload.rate_limits, config.onThreshold, file);
-    if (rotation) rotation.runRotation(payload.rate_limits, config.rotation, file, now);
+    if (rotation) {
+        rotation.runRotation(payload.rate_limits, config.rotation, file, now, {
+            session: typeof payload.session_id === "string" ? payload.session_id : undefined,
+            transcript: payload.transcript_path,
+        });
+    }
     // Real processes, real clock: a fixture payload (pinned `_now`) or --demo must not sweep them.
     // Imported only where it can run: the stuck copies exist only on Windows.
     if (config.reapStuck && process.platform === "win32" && !has("--demo") && now === undefined) {

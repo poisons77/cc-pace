@@ -14,7 +14,7 @@
 // Nothing here may throw or block: this runs inside a synchronous statusline render.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { computePace, WINDOW_SECS, windowSecs as windowLength } from "./pace.js";
@@ -196,9 +196,9 @@ function exhausted(limits, rule, account, now, history) {
 // Two readings of one window carry the same reset, give or take the payload's jitter.
 const SAME_WINDOW_SECS = 300;
 
-// How far past another account's last reading a stale copy of its payload can still have climbed:
-// turns in flight at the switch finish on the account being left, after it was last filed.
-const STALE_CLIMB_PCT = 2;
+// A session that reported nothing new for this long is forgotten; its next reading counts as a
+// first sight again.
+const SESSION_KEEP_SECS = WINDOW_SECS.seven_day;
 
 const sameWindow = (a, b) => Math.abs(a - b) <= SAME_WINDOW_SECS;
 
@@ -222,9 +222,9 @@ function liveReadings(limits, rule, now) {
  *
  * A window cannot move before its reset, so a reading outside the active account's own saved,
  * still running window belongs to some other account - or to a reset granted early. It is taken as
- * another account's only when it also falls in that account's saved window, at no more than that
- * account could have reached since it was left. Anything else - a first reading, a new week, two
- * accounts that happen to share a reset - is taken as the active account's.
+ * another account's when it falls in that account's saved, still running window, at any use: use
+ * moves both ways, so its level says nothing of whose it is. Anything else - a first reading, a new
+ * week - is taken as the active account's.
  *
  * Except on the account rotation has just landed on, whose first reading decides whether to stop
  * and ask: there, any reading in another account's saved window waits for the next one, since the
@@ -232,42 +232,150 @@ function liveReadings(limits, rule, now) {
  */
 function foreignPayload(state, active, limits, rule, now) {
     const verifying = state.verify === active;
-    return liveReadings(limits, rule, now).some(({ key, used, resets }) => {
+    return liveReadings(limits, rule, now).some(({ key, resets }) => {
         const own = state.seen?.[active]?.buckets?.[key];
         if (own && own.resets > now && sameWindow(own.resets, resets)) return false;
         if (!verifying && (!own || own.resets <= now)) return false;
         return Object.entries(state.seen ?? {}).some(([name, seen]) => {
             const other = seen?.buckets?.[key];
-            return name !== active && other && sameWindow(other.resets, resets) && used <= other.used + STALE_CLIMB_PCT;
+            return name !== active && other?.resets > now && sameWindow(other.resets, resets);
         });
     });
 }
 
 /**
- * What the payload said about each account, kept from the renders where it was the active one.
+ * Files fresh readings of a payload that describes another account under that account: the one
+ * other account whose saved window the reading falls in. Two candidates name nobody, and nothing
+ * is filed.
+ */
+function fileElsewhere(state, active, readings, fresh, now) {
+    let next = state;
+    for (const { key, used, resets } of readings) {
+        if (!fresh.has(key)) continue;
+        const owners = Object.entries(state.seen ?? {}).filter(([name, seen]) => {
+            const saved = seen?.buckets?.[key];
+            return name !== active && saved?.resets > now && sameWindow(saved.resets, resets);
+        });
+        if (owners.length !== 1) continue;
+        const [name, seen] = owners[0];
+        next = { ...next, seen: { ...next.seen, [name]: { at: now, buckets: { ...seen.buckets, [key]: { used, resets } } } } };
+    }
+    return next;
+}
+
+/**
+ * Which of this payload's readings arrived with a reply this session had not reported yet, and the
+ * state with the session's report filed.
+ *
+ * Every open session redraws its status line on a timer, idle or not, with the `rate_limits` of its
+ * own last reply - so a session idle for hours keeps reporting the numbers of that hour. A reading
+ * is fresh only when it differs from what the same session reported before: an unchanged one is a
+ * repeat, and a session seen for the first time may be such a repeat too.
+ */
+function trackSession(state, session, readings, now) {
+    const sessions = state.sessions ?? {};
+    const reported = sessions[session]?.readings ?? null;
+    const fresh = new Set(
+        readings
+            .filter(({ key, used, resets }) => reported && !(reported[key]?.used === used && reported[key]?.resets === resets))
+            .map(({ key }) => key),
+    );
+    const kept = Object.fromEntries(Object.entries(sessions).filter(([, s]) => now - (s?.at ?? 0) < SESSION_KEEP_SECS));
+    const current = Object.fromEntries(readings.map(({ key, used, resets }) => [key, { used, resets }]));
+    if (readings.length === 0 || JSON.stringify(reported) === JSON.stringify(current)) {
+        const pruned = Object.keys(kept).length !== Object.keys(sessions).length;
+        return { state: pruned ? { ...state, sessions: kept } : state, fresh };
+    }
+    return { state: { ...state, sessions: { ...kept, [session]: { ...kept[session], at: now, readings: current } } }, fresh };
+}
+
+// How much of a transcript's end is searched for a stop on a limit: the stop is its last entry.
+const STOP_TAIL_BYTES = 64 * 1024;
+
+/**
+ * The last turn this transcript lost to a usage limit: `{ key, resets, at }`, or null.
+ *
+ * A turn refused for the limit brings no `rate_limits` with it, so the payload keeps the numbers of
+ * the reply before. Claude Code writes the refusal into the transcript, naming the window and its
+ * reset - the account was at 100% of that window when it was written.
+ */
+function limitStop(transcript) {
+    if (typeof transcript !== "string" || !transcript) return null;
+    let text;
+    try {
+        const fd = openSync(transcript, "r");
+        try {
+            const size = fstatSync(fd).size;
+            const length = Math.min(size, STOP_TAIL_BYTES);
+            const buffer = Buffer.alloc(length);
+            readSync(fd, buffer, 0, length, size - length);
+            text = buffer.toString("utf8");
+        } finally {
+            closeSync(fd);
+        }
+    } catch {
+        return null;
+    }
+    const lines = text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes('"usage_limit_reached"')) continue;
+        try {
+            const entry = JSON.parse(lines[i]);
+            const info = entry.apiErrorParams?.rate_limit_info;
+            const at = Math.floor(Date.parse(entry.timestamp) / 1000);
+            if (typeof info?.rateLimitType === "string" && typeof info.resetsAt === "number" && at > 0) {
+                return { key: info.rateLimitType, resets: info.resetsAt, at };
+            }
+        } catch {
+            /* the first line of the tail is cut: nothing before it is read */
+        }
+        return null;
+    }
+    return null;
+}
+
+/**
+ * What the payload said about each account, kept from the renders where it was the active one -
+ * the one reading every session decides on.
  *
  * The payload describes one account, so this is the only way the others are ever known. It is
  * stale on utilization and exact on when the window rolls over - and staleness barely costs
  * anything, because an account nobody is using does not climb. What ages out is the reset, and a
  * reset in the past is the strongest possible answer: the window has refilled.
  *
- * Use within a window only climbs, so a lower reading of the window already saved is a stale
- * payload and the saved one stands. A reading whose reset has passed describes a window already
+ * Only a fresh reading replaces a saved window still running, whichever way it moves: use can drop
+ * mid-window when the server lowers it. A repeated one is filed only where nothing runs yet, or
+ * where it describes another window. A reading whose reset has passed describes a window already
  * gone and is not filed.
  */
-function observe(state, active, limits, rule, now) {
-    if (!active || !limits) return state;
+function observe(state, active, readings, fresh, now) {
+    if (!active) return state;
     const prior = state.seen?.[active]?.buckets;
     const buckets = {};
-    for (const { key, used, resets } of liveReadings(limits, rule, now)) {
+    for (const { key, used, resets } of readings) {
         const saved = prior?.[key];
-        const climbed = saved && sameWindow(saved.resets, resets) ? Math.max(saved.used, used) : used;
-        buckets[key] = { used: climbed, resets };
+        // A window other than the saved one is news by itself: a stale payload of another account
+        // was dropped before this, and a reset granted early starts a new week.
+        const repeat = saved?.resets > now && sameWindow(saved.resets, resets) && !fresh.has(key);
+        buckets[key] = repeat ? saved : { used, resets };
     }
     if (Object.keys(buckets).length === 0) return state;
 
     if (JSON.stringify(prior) === JSON.stringify(buckets)) return state;
     return { ...state, seen: { ...state.seen, [active]: { at: now, buckets } } };
+}
+
+/**
+ * The payload with each window of the active account replaced by its saved reading, so every
+ * session decides on the same numbers instead of its own last reply.
+ */
+function savedLimits(limits, seen, now) {
+    if (!limits || !seen?.buckets) return limits;
+    const merged = { ...limits };
+    for (const [key, bucket] of Object.entries(seen.buckets)) {
+        if (limits[key] && bucket.resets > now) merged[key] = { ...limits[key], used_percentage: bucket.used, resets_at: bucket.resets };
+    }
+    return merged;
 }
 
 /**
@@ -486,11 +594,12 @@ function decideAmong({ limits, rule, active, state, now, logins, history }) {
  */
 function pendingQuestion(state, active, over, now) {
     if (over.length === 0) return null;
+    if (state.ask?.on === active) return state.ask;
     if (state.verify === active) {
         const used = Math.round(Math.max(...over.map((entry) => entry.limit.used_percentage)));
         return { reason: "spent", on: active, name: active, used, at: now };
     }
-    return state.ask?.on === active ? state.ask : null;
+    return null;
 }
 
 /**
@@ -669,9 +778,11 @@ const readingsOf = (over) =>
     over.map(({ key, limit, burn }) => `${key}:${Math.round(limit.used_percentage)}%${burn ? "~burn" : ""}`).join(",");
 
 /**
- * Evaluates the rule and switches when due. Returns the action taken, or null.
+ * Evaluates the rule and switches when due. Returns the action taken, or null. `session` is the
+ * payload's `session_id`: each session's readings are told apart from its repeats by it.
+ * `transcript` is the payload's `transcript_path`, read for a turn stopped on a limit.
  */
-export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.now() / 1000)) {
+export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.now() / 1000), { session = "unknown", transcript } = {}) {
     try {
         // Switched off from cc-account's menu: no decision, no spawn, no status and no filing.
         if (rule?.enabled === false) return null;
@@ -722,18 +833,47 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
         // and record nothing, because filing these readings under the new account would write the
         // account you just left into the ledger as though it were the one you arrived at.
         // A session idle since a switch still holds another account's numbers: the same rule applies.
-        const settling = nowSecs - (switchedAt ?? 0) < SETTLE_SECS;
-        if (settling || foreignPayload(state, active, limits, rule, nowSecs)) {
+        // A turn stopped on a limit since the last switch is the active account at 100% of that
+        // window, whatever the payload still repeats from the reply before.
+        const found = limitStop(transcript);
+        const stop =
+            found && found.at >= (switchedAt ?? 0) && found.resets > nowSecs && watchedBuckets(rule).some((b) => b.key === found.key)
+                ? found
+                : null;
+        if (stop) limits = { ...limits, [stop.key]: { ...limits?.[stop.key], used_percentage: 100, resets_at: stop.resets } };
+
+        // A settling render reports nothing either: a reply that lands while it waits is still news
+        // to the first render that reads it.
+        if (nowSecs - (switchedAt ?? 0) < SETTLE_SECS) {
             const text = display(rule, state, nowSecs, { active });
             if (state.display !== text) writeState(file, { ...state, display: text });
             return null;
         }
+        const readings = liveReadings(limits, rule, nowSecs);
+        let { state: reported, fresh } = trackSession(state, session, readings, nowSecs);
+        // A session still on the account it last spoke to: its news is that account's, not the
+        // active one's, and decides nothing here.
+        if (foreignPayload(state, active, limits, rule, nowSecs)) {
+            const filed = fileElsewhere(reported, active, readings, fresh, nowSecs);
+            const text = display(rule, filed, nowSecs, { active });
+            if (filed !== state || state.display !== text) writeState(file, { ...filed, display: text });
+            return null;
+        }
+
+        // Filed once per stop: a session seen for the first time still reports a stop as news.
+        if (stop && reported.sessions?.[session]?.stopAt !== stop.at) {
+            fresh = new Set([...fresh, stop.key]);
+            const own = reported.sessions?.[session];
+            reported = { ...reported, sessions: { ...reported.sessions, [session]: { ...own, at: nowSecs, stopAt: stop.at } } };
+        }
 
         // A render that only files a reading still has something new to save, and the checks below
         // compare against the post-observation state - so the change is tracked here or not at all.
-        let observed = trackPool(observe(state, active, limits, rule, nowSecs), active, limits, rule, nowSecs);
+        const filedReading = observe(reported, active, readings, fresh, nowSecs);
+        const shared = savedLimits(limits, filedReading.seen?.[active], nowSecs);
+        let observed = trackPool(filedReading, active, shared, rule, nowSecs);
         const ranking = publishedRanking(rankAccounts(rule, observed, logins, nowSecs), nowSecs);
-        const outlook = forecast(rule, observed, logins, limits, nowSecs);
+        const outlook = forecast(rule, observed, logins, shared, nowSecs);
         // The forecast moves with the burn, more often than the ranking; each is rewritten when its
         // own content moves, and both whenever the ranking is.
         const rankingMoved = rankingDue(observed.ranking, ranking, nowSecs);
@@ -746,11 +886,16 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
             };
         }
         const filed = observed !== state;
-        const over = exhausted(limits, rule, active, nowSecs, history);
+        const over = exhausted(shared, rule, active, nowSecs, history);
         const asked = peers ? pendingQuestion(state, active, over, nowSecs) : state.ask ?? null;
-        state = { ...observed, verify: null, ask: asked };
+        // The account just landed on is checked on the first reading filed as its own, not on a
+        // repeat the saved one overruled.
+        const own = filedReading.seen?.[active]?.buckets;
+        const trusted = readings.length > 0 && readings.every((r) => own?.[r.key]?.used === r.used && own[r.key].resets === r.resets);
+        const verify = trusted ? null : (observed.verify ?? null);
+        state = { ...observed, verify, ask: asked };
 
-        let hit = asked ? null : decide({ limits, rule, active, state, now: nowSecs, logins, history });
+        let hit = asked ? null : decide({ limits: shared, rule, active, state, now: nowSecs, logins, history });
         if (hit && peers && unread(rule, state.seen?.[hit.target], nowSecs)) {
             const readAt = state.seen?.[hit.target]?.at ?? null;
             state = { ...state, ask: { reason: "unread", on: active, name: hit.target, readAt, at: nowSecs } };
@@ -758,7 +903,7 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
         }
         const raised = state.ask && state.ask !== observed.ask ? state.ask : null;
         const changed =
-            filed || (observed.verify ?? null) !== null || JSON.stringify(observed.ask ?? null) !== JSON.stringify(state.ask);
+            filed || (observed.verify ?? null) !== verify || JSON.stringify(observed.ask ?? null) !== JSON.stringify(state.ask);
         if (raised) {
             logEvent(configFile, rule, "ask", {
                 reason: raised.reason,
@@ -830,6 +975,7 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
             // The ledger survives the switch: it is how the account being left is judged when it
             // becomes a candidate again.
             seen: state.seen,
+            sessions: state.sessions,
             // cc-account reads the ranking during the switch too, so it survives like the ledger.
             ranking: state.ranking,
             forecast: state.forecast,
