@@ -679,6 +679,32 @@ test("a turn stopped on a limit files the active account at 100% of that window 
     assert.equal(home.state().target, "B");
 });
 
+test("a reply written before the switch is the account before it, even in a window nobody's saved", () => {
+    const home = engineHome("cc-pace-predates-");
+    const aWeek = NOW + 5 * 86400;
+    // B's saved week has rolled over, so its new week is in no one's saved window.
+    const seen = {
+        A: { at: NOW - 600, buckets: { seven_day: { used: 85, resets: aWeek } } },
+        B: { at: NOW - 3 * 86400, buckets: { seven_day: { used: 83, resets: NOW - 86400 } } },
+    };
+    writeFileSync(home.stateFile, JSON.stringify({ seen }));
+    const s = { session: "s", transcript: join(dirname(home.stateFile), "session.jsonl") };
+    const reply = (at) => JSON.stringify({ type: "assistant", timestamp: new Date(at * 1000).toISOString(), message: {} });
+    const spentB = { seven_day: { used_percentage: 100, resets_at: NOW + 86400 } };
+
+    // Moved back to A by hand from B, which is spent; the session last spoke on B, and still shows B's 100%.
+    home.publish("A", NOW - 600);
+    writeFileSync(s.transcript, `{"type":"user"}\n${reply(NOW - 900)}\n`);
+    assert.equal(runRotation(spentB, home.rule, home.configFile, NOW, s), null, "A is not spent: no switch");
+    assert.deepEqual(home.state().seen.A, seen.A, "A keeps its own reading");
+
+    // Its first reply after the switch is A's.
+    writeFileSync(s.transcript, `{"type":"user"}\n${reply(NOW + 30)}\n`);
+    const ownA = { seven_day: { used_percentage: 86, resets_at: aWeek } };
+    assert.equal(runRotation(ownA, home.rule, home.configFile, NOW + 60, s), null);
+    assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 86, resets: aWeek });
+});
+
 /** A temporary engine home: config, published identity, and a reader for the engine's own state. */
 function engineHome(prefix, extra = {}) {
     const dir = mkdtempSync(join(tmpdir(), prefix));

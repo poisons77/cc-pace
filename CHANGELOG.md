@@ -3,6 +3,14 @@
 Every release is also on [GitHub Releases](https://github.com/poisons77/cc-pace/releases) and on npm
 as [`claude-code-pace`](https://www.npmjs.com/package/claude-code-pace).
 
+## Unreleased
+
+**Fixed**
+
+- After a switch back to an account by hand, rotation could file the account just left (spent at
+  100%) as the one now active, move away from it, and pick the spent account as the fresh one. A
+  session whose last reply came before the switch is now read as the account before it.
+
 ## 0.7.1 - 2026-12-04
 
 **Changed**

@@ -289,8 +289,38 @@ function trackSession(state, session, readings, now) {
     return { state: { ...state, sessions: { ...kept, [session]: { ...kept[session], at: now, readings: current } } }, fresh };
 }
 
-// How much of a transcript's end is searched for a stop on a limit: the stop is its last entry.
-const STOP_TAIL_BYTES = 64 * 1024;
+// How much of a transcript's end is searched for its last reply and a stop on a limit.
+const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+
+/** The lines of the transcript's tail, last first, or [] when there is none to read. */
+function transcriptTail(transcript) {
+    if (typeof transcript !== "string" || !transcript) return [];
+    try {
+        const fd = openSync(transcript, "r");
+        try {
+            const size = fstatSync(fd).size;
+            const length = Math.min(size, TRANSCRIPT_TAIL_BYTES);
+            const buffer = Buffer.alloc(length);
+            readSync(fd, buffer, 0, length, size - length);
+            return buffer.toString("utf8").split("\n").reverse();
+        } finally {
+            closeSync(fd);
+        }
+    } catch {
+        return [];
+    }
+}
+
+/** A transcript line parsed, or null: the first line of the tail is cut. */
+function entryOf(line) {
+    try {
+        return JSON.parse(line);
+    } catch {
+        return null;
+    }
+}
+
+const secondsOf = (timestamp) => Math.floor(Date.parse(timestamp) / 1000);
 
 /**
  * The last turn this transcript lost to a usage limit: `{ key, resets, at }`, or null.
@@ -299,37 +329,29 @@ const STOP_TAIL_BYTES = 64 * 1024;
  * the reply before. Claude Code writes the refusal into the transcript, naming the window and its
  * reset - the account was at 100% of that window when it was written.
  */
-function limitStop(transcript) {
-    if (typeof transcript !== "string" || !transcript) return null;
-    let text;
-    try {
-        const fd = openSync(transcript, "r");
-        try {
-            const size = fstatSync(fd).size;
-            const length = Math.min(size, STOP_TAIL_BYTES);
-            const buffer = Buffer.alloc(length);
-            readSync(fd, buffer, 0, length, size - length);
-            text = buffer.toString("utf8");
-        } finally {
-            closeSync(fd);
-        }
-    } catch {
-        return null;
+function limitStop(tail) {
+    const line = tail.find((l) => l.includes('"usage_limit_reached"'));
+    const entry = line ? entryOf(line) : null;
+    const info = entry?.apiErrorParams?.rate_limit_info;
+    const at = secondsOf(entry?.timestamp);
+    if (typeof info?.rateLimitType === "string" && typeof info.resetsAt === "number" && at > 0) {
+        return { key: info.rateLimitType, resets: info.resetsAt, at };
     }
-    const lines = text.split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-        if (!lines[i].includes('"usage_limit_reached"')) continue;
-        try {
-            const entry = JSON.parse(lines[i]);
-            const info = entry.apiErrorParams?.rate_limit_info;
-            const at = Math.floor(Date.parse(entry.timestamp) / 1000);
-            if (typeof info?.rateLimitType === "string" && typeof info.resetsAt === "number" && at > 0) {
-                return { key: info.rateLimitType, resets: info.resetsAt, at };
-            }
-        } catch {
-            /* the first line of the tail is cut: nothing before it is read */
-        }
-        return null;
+    return null;
+}
+
+/**
+ * When the reply the payload's `rate_limits` came from was written, in unix seconds, or null when
+ * the tail holds none.
+ *
+ * Claude Code reads the credentials on each request, so a reply written before the last switch
+ * came from the account before it, however recently the session last rendered.
+ */
+function lastReplyAt(tail) {
+    for (const line of tail) {
+        if (!line.includes('"type":"assistant"') || line.includes('"usage_limit_reached"')) continue;
+        const at = secondsOf(entryOf(line)?.timestamp);
+        if (at > 0) return at;
     }
     return null;
 }
@@ -831,7 +853,8 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
         // A session idle since a switch still holds another account's numbers: the same rule applies.
         // A turn stopped on a limit since the last switch is the active account at 100% of that
         // window, whatever the payload still repeats from the reply before.
-        const found = limitStop(transcript);
+        const tail = transcriptTail(transcript);
+        const found = limitStop(tail);
         const stop =
             found && found.at >= (switchedAt ?? 0) && found.resets > nowSecs && watchedBuckets(rule).some((b) => b.key === found.key)
                 ? found
@@ -848,8 +871,11 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
         const readings = liveReadings(limits, rule, nowSecs);
         let { state: reported, fresh } = trackSession(state, session, readings, nowSecs);
         // A session still on the account it last spoke to: its news is that account's, not the
-        // active one's, and decides nothing here.
-        if (foreignPayload(state, active, limits, rule, nowSecs)) {
+        // active one's, and decides nothing here. A reply written before the switch says so
+        // outright; without one, the windows the payload names have to tell.
+        const replyAt = lastReplyAt(tail);
+        const predates = !stop && replyAt !== null && replyAt < (switchedAt ?? 0);
+        if (predates || foreignPayload(state, active, limits, rule, nowSecs)) {
             const filed = fileElsewhere(reported, active, readings, fresh, nowSecs);
             const text = display(rule, filed, nowSecs, { active });
             if (filed !== state || state.display !== text) writeState(file, { ...filed, display: text });
