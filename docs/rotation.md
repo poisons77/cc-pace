@@ -235,6 +235,10 @@ Nothing measurable. The status line is written first; the engine then runs, and 
 spawned detached and never awaited. The rendered text is stored as a finished string, so displaying
 it is a single field read.
 
+**A free weekly reset lifts the weekly bar.** With `resets` in that file, account name to the unix second
+a free reset ends, an account that has one is left only at 99% of its week. cc-account publishes it from
+the resets noted with `cc-account offer add`. The 5-hour bar is unchanged.
+
 ## Requirements and limits
 
 The account tool must publish which account is live, because **the statusline payload contains no

@@ -3,6 +3,14 @@
 Every release is also on [GitHub Releases](https://github.com/poisons77/cc-pace/releases) and on npm
 as [`claude-code-pace`](https://www.npmjs.com/package/claude-code-pace).
 
+## Unreleased
+
+**New**
+
+- An account with a free weekly reset waiting, noted in cc-account with `offer add`, is used up to 99%
+  before rotation leaves it, whatever its weekly bar. The reset gives the week back, so what the bar
+  kept aside was lost. Its 5-hour bar still counts, and the weekly bar is back once the reset is taken.
+
 ## 0.7.2 - 2026-12-21
 
 **Fixed**

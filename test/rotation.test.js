@@ -705,6 +705,26 @@ test("a reply written before the switch is the account before it, even in a wind
     assert.deepEqual(home.state().seen.A.buckets.seven_day, { used: 86, resets: aWeek });
 });
 
+test("an account with a free weekly reset is used past its bar, until the reset is gone", () => {
+    const home = engineHome("cc-pace-reset-", { perAccount: { A: { seven_day: 80 }, B: { seven_day: 80 } }, buckets: { seven_day: 95, five_hour: 90 } });
+    const publish = (resets) => writeFileSync(join(home.rule.store, "rotation-state.json"), JSON.stringify({ active: "A", switchedAt: 0, resets }));
+    const use = (week, h5 = 10) => ({
+        seven_day: { used_percentage: week, resets_at: NOW + 3 * 86400 },
+        five_hour: { used_percentage: h5, resets_at: NOW + 3600 },
+    });
+
+    publish({ A: NOW + 86400 });
+    assert.equal(runRotation(use(90), home.rule, home.configFile, NOW), null, "past 80, but a reset waits");
+    assert.equal(runRotation(use(99), home.rule, home.configFile, NOW + 60), "to-peer", "the last percent stays");
+
+    const other = engineHome("cc-pace-reset-h5-", home.rule);
+    assert.equal(runRotation(use(90, 91), other.rule, other.configFile, NOW), "to-peer", "the 5-hour bar is not lifted");
+
+    const ended = engineHome("cc-pace-reset-ended-", home.rule);
+    publish({ A: NOW - 1 });
+    assert.equal(runRotation(use(90), ended.rule, ended.configFile, NOW), "to-peer", "the reset has ended");
+});
+
 /** A temporary engine home: config, published identity, and a reader for the engine's own state. */
 function engineHome(prefix, extra = {}) {
     const dir = mkdtempSync(join(tmpdir(), prefix));

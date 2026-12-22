@@ -50,8 +50,8 @@ const RANKING_REFRESH_SECS = 600;
 
 /**
  * What cc-account publishes on every switch, save, renewal and session start - the only reliable
- * source of account identity. One read: `active`, when it last changed, and when each login stops
- * refreshing (`null` when unknown).
+ * source of account identity. One read: `active`, when it last changed, when each login stops
+ * refreshing (`null` when unknown), and until when an account has a free weekly reset to take.
  */
 function published(store) {
     try {
@@ -60,9 +60,10 @@ function published(store) {
             active: doc.active ?? null,
             switchedAt: typeof doc.switchedAt === "number" ? doc.switchedAt : null,
             logins: doc.logins && typeof doc.logins === "object" ? doc.logins : {},
+            resets: doc.resets && typeof doc.resets === "object" ? doc.resets : {},
         };
     } catch {
-        return { active: null, switchedAt: null, logins: {} };
+        return { active: null, switchedAt: null, logins: {}, resets: {} };
     }
 }
 
@@ -163,6 +164,23 @@ export function watchedBuckets(rule, account) {
     }
     const keys = Array.isArray(rule?.buckets) && rule.buckets.length ? rule.buckets : [rule?.bucket ?? "five_hour"];
     return keys.map((key) => entryOf(key, fallbackAt));
+}
+
+// An account with an unused free weekly reset is left only here. The reset gives the whole week back,
+// so what its own bar keeps would be thrown away; the last percent lets a session move on before a
+// turn is cut off. cc-account plans with the same number (`RESET_BAR`).
+const FREE_RESET_AT = 99;
+
+/** The rule with the weekly bar lifted for each account whose free reset has not ended by `now`. */
+function withFreeResets(rule, resets, now) {
+    const lifted = Object.entries(resets).filter(([, until]) => typeof until === "number" && until > now);
+    if (lifted.length === 0) return rule;
+    const perAccount = { ...rule.perAccount };
+    for (const [name] of lifted) {
+        const own = watchedBuckets(rule, name).find((bucket) => bucket.key === "seven_day");
+        if (own) perAccount[name] = { ...perAccount[name], seven_day: { at: Math.max(own.at, FREE_RESET_AT), lateAt: false } };
+    }
+    return { ...rule, perAccount };
 }
 
 /**
@@ -812,7 +830,8 @@ export function runRotation(limits, rule, configFile, nowSecs = Math.floor(Date.
         const stored = readState(file);
         // Mid-write by another session, or damaged: skip this render rather than replace it.
         if (stored === null) return null;
-        const { active, switchedAt, logins } = published(store);
+        const { active, switchedAt, logins, resets } = published(store);
+        rule = withFreeResets(rule, resets, nowSecs);
         // Read-only here: the status line writes the history on every render.
         const history = typeof rule.switchAheadSecs === "number" ? readHistory(historyPath(configFile)) : null;
 
